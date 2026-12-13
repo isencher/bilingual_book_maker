@@ -1,9 +1,21 @@
 import sys
 from pathlib import Path
 
+from book_maker.session_context import after_checkpoint
+from book_maker.files import sha256_bytes
 from book_maker.utils import prompt_config_to_kwargs
 
 from .base_loader import BaseBookLoader
+from book_maker.redaction import redact
+from book_maker.request_retry import refused_by_provider
+
+from .plain_progress import (
+    progress_path,
+    read_progress,
+    resume_available,
+    settings,
+    write_progress,
+)
 
 
 class TXTBookLoader(BaseBookLoader):
@@ -20,14 +32,20 @@ class TXTBookLoader(BaseBookLoader):
         prompt_config=None,
         single_translate=False,
         context_flag=False,
+        context_paragraph_limit=0,
         temperature=1.0,
+        source_lang="auto",
+        parallel_workers=1,
     ) -> None:
         self.txt_name = txt_name
+        self._prompt_config = prompt_config
+        self.language = language
         self.translate_model = model(
             key,
             language,
             api_base=model_api_base,
             temperature=temperature,
+            source_lang=source_lang,
             **prompt_config_to_kwargs(prompt_config),
         )
         self.is_test = is_test
@@ -37,81 +55,115 @@ class TXTBookLoader(BaseBookLoader):
         self.test_num = test_num
         self.batch_size = 10
         self.single_translate = single_translate
+        self.parallel_workers = max(1, parallel_workers)
 
         try:
-            with open(f"{txt_name}", encoding="utf-8") as f:
-                self.origin_book = f.read().splitlines()
+            raw = Path(txt_name).read_bytes()
+            self._source_sha256 = sha256_bytes(raw)
+            self.origin_book = raw.decode("utf-8").splitlines()
 
         except Exception as e:
             raise Exception("can not load file") from e
 
         self.resume = resume
-        self.bin_path = f"{Path(txt_name).parent}/.{Path(txt_name).stem}.temp.bin"
-        if self.resume:
-            self.load_state()
+        self.bin_path = progress_path(txt_name)
 
     @staticmethod
     def _is_special_text(text):
-        return text.isdigit() or text.isspace() or len(text) == 0
+        return not text.strip() or text.strip().isdigit()
 
     def _make_new_book(self, book):
         pass
 
     def make_bilingual_book(self):
-        index = 0
-        p_to_save_len = len(self.p_to_save)
-
+        self._binding = settings(
+            self._source_sha256,
+            self.language,
+            self._resolved_prompt(),
+            line_groups=True,
+            batch_size=self.batch_size,
+            sample_lines=self.test_num if self.is_test else None,
+        )
+        if self.resume and resume_available(self.bin_path, self.txt_name):
+            with read_progress(self.bin_path) as state:
+                saved = state["paragraph_batches"]
+                if (
+                    state["text_settings"] != self._binding
+                    or not isinstance(saved, list)
+                    or len(saved)
+                    > sum(not special for special, _ in self._source_groups())
+                    or not all(isinstance(item, str) for item in saved)
+                ):
+                    raise ValueError
+                self.p_to_save = saved
         try:
-            sliced_list = [
-                self.origin_book[i : i + self.batch_size]
-                for i in range(0, len(self.origin_book), self.batch_size)
-            ]
-            for i in sliced_list:
-                # fix the format thanks https://github.com/tudoujunha
-                batch_text = "\n".join(i)
-                if self._is_special_text(batch_text):
-                    continue
-                if not self.resume or index >= p_to_save_len:
-                    try:
-                        temp = self.translate_model.translate(batch_text)
-                    except Exception as e:
-                        print(e)
-                        raise Exception("Something is wrong when translate") from e
-                    self.p_to_save.append(temp)
-                    if not self.single_translate:
-                        self.bilingual_result.append(batch_text)
-                    self.bilingual_result.append(temp)
-                index += self.batch_size
-                if self.is_test and index > self.test_num:
-                    break
-
-            self.save_file(
-                f"{Path(self.txt_name).parent}/{Path(self.txt_name).stem}_bilingual.txt",
-                self.bilingual_result,
+            self.bilingual_result = self._render_bilingual_result(
+                translate_missing=True
             )
 
-        except (KeyboardInterrupt, Exception) as e:
-            print(e)
+            out_path = (
+                f"{Path(self.txt_name).parent}/"
+                f"{Path(self.txt_name).stem}_bilingual.txt"
+            )
+            self.save_file(out_path, self.bilingual_result)
+            self.announce_saved_book(out_path)
+
+        except KeyboardInterrupt:
+            print("Interrupted. Saving progress so you can resume later.")
             print("you can resume it next time")
             self._save_progress()
             self._save_temp_book()
-            sys.exit(0)
+            sys.exit(130)
+        except Exception as e:
+            if not refused_by_provider(e):
+                print(redact(e))
+                print("you can resume it next time")
+            self._save_progress()
+            self._save_temp_book()
+            raise
+
+    def _source_groups(self):
+        lines = self.origin_book[: self.test_num] if self.is_test else self.origin_book
+        for start in range(0, len(lines), self.batch_size):
+            group = lines[start : start + self.batch_size]
+            yield all(self._is_special_text(line) for line in group), "\n".join(group)
+
+    def _render_bilingual_result(self, translate_missing):
+        result = []
+        batch_index = 0
+        for special, batch_text in self._source_groups():
+            if special:
+                result.append(batch_text)
+                continue
+            if batch_index < len(self.p_to_save):
+                translated_text = self.p_to_save[batch_index]
+            elif translate_missing:
+                try:
+                    translated_text = self.translate_model.translate(batch_text)
+                except Exception as e:
+                    if refused_by_provider(e):
+                        raise
+                    print(redact(e))
+                    raise Exception("Something is wrong when translate") from e
+                self.p_to_save.append(translated_text)
+                self._save_progress()
+                after_checkpoint()
+            else:
+                translated_text = None
+
+            if not self.single_translate:
+                result.append(batch_text)
+            if translated_text is not None:
+                result.append(translated_text)
+
+            batch_index += 1
+
+        return result
 
     def _save_temp_book(self):
-        index = 0
-        sliced_list = [
-            self.origin_book[i : i + self.batch_size]
-            for i in range(0, len(self.origin_book), self.batch_size)
-        ]
-
-        for i in range(len(sliced_list)):
-            batch_text = "".join(sliced_list[i])
-            self.bilingual_temp_result.append(batch_text)
-            if self._is_special_text(self.origin_book[i]):
-                continue
-            if index < len(self.p_to_save):
-                self.bilingual_temp_result.append(self.p_to_save[index])
-            index += 1
+        self.bilingual_temp_result = self._render_bilingual_result(
+            translate_missing=False
+        )
 
         self.save_file(
             f"{Path(self.txt_name).parent}/{Path(self.txt_name).stem}_bilingual_temp.txt",
@@ -119,22 +171,7 @@ class TXTBookLoader(BaseBookLoader):
         )
 
     def _save_progress(self):
-        try:
-            with open(self.bin_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(self.p_to_save))
-        except:
-            raise Exception("can not save resume file")
-
-    def load_state(self):
-        try:
-            with open(self.bin_path, encoding="utf-8") as f:
-                self.p_to_save = f.read().splitlines()
-        except Exception as e:
-            raise Exception("can not load resume file") from e
-
-    def save_file(self, book_path, content):
-        try:
-            with open(book_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(content))
-        except:
-            raise Exception("can not save file")
+        write_progress(
+            self.bin_path,
+            {"text_settings": self._binding, "paragraph_batches": self.p_to_save},
+        )

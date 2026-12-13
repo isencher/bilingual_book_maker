@@ -1,16 +1,52 @@
 """
 inspired by: https://github.com/jesselau76/srt-gpt-translator, MIT License
 """
+
+import codecs
 import re
 import sys
 from pathlib import Path
 
+from book_maker.session_context import after_checkpoint
+from book_maker.files import sha256_bytes
+from book_maker.request_retry import request_attempts
 from book_maker.utils import prompt_config_to_kwargs
 
 from .base_loader import BaseBookLoader
+from book_maker.redaction import redact
+from book_maker.request_retry import refused_by_provider
+
+from .plain_progress import (
+    progress_path,
+    read_progress,
+    resume_available,
+    settings,
+    write_progress,
+)
+
+# This loader's own default prompt, and the reason it has one: a subtitle
+# block is a number, a timeline and the line, and a model told only
+# "translate this" rewrites all three. It is a *default* — `--prompt` sits on
+# top of it section by section, the way every other loader's default gives
+# way. An operator replacing the `user` template takes the timeline
+# instruction with it, which is what the CLI's C4 row says out loud.
+DEFAULT_PROMPT_CONFIG = {
+    "system": "You are a srt subtitle file translator.",
+    "user": (
+        "Translate the following subtitle text into {language}, but keep the "
+        "subtitle number and timeline and newlines unchanged: \n{text}"
+    ),
+}
+
+
+EMPTY_CUE = "The reply for subtitle {number} contained no text."
+RETRY_CUES_SEPARATELY = "retry it one by one:  {first} - {last}"
 
 
 class SRTBookLoader(BaseBookLoader):
+    # An srt block is separated from the next by a blank line.
+    SAVE_FILE_SEPARATOR = "\n\n"
+
     def __init__(
         self,
         srt_name,
@@ -24,20 +60,26 @@ class SRTBookLoader(BaseBookLoader):
         prompt_config=None,
         single_translate=False,
         context_flag=False,
+        context_paragraph_limit=0,
         temperature=1.0,
+        source_lang="auto",
+        parallel_workers=1,
     ) -> None:
         self.srt_name = srt_name
+        self._prompt_config = {**DEFAULT_PROMPT_CONFIG, **(prompt_config or {})}
+        self.language = language
         self.translate_model = model(
             key,
             language,
             api_base=model_api_base,
             temperature=temperature,
-            **prompt_config_to_kwargs(
-                {
-                    "system": "You are a srt subtitle file translator.",
-                    "user": "Translate the following subtitle text into {language}, but keep the subtitle number and timeline and newlines unchanged: \n{text}",
-                }
-            ),
+            source_lang=source_lang,
+            # The operator's sections over this loader's own, one by one: a
+            # `--prompt` carrying only a `user` template keeps the subtitle
+            # system message rather than silently losing it. The whole config
+            # used to be discarded here, so `--prompt` was accepted and did
+            # nothing on srt books.
+            **prompt_config_to_kwargs(self._prompt_config),
         )
         self.is_test = is_test
         self.p_to_save = []
@@ -47,22 +89,20 @@ class SRTBookLoader(BaseBookLoader):
         self.accumulated_num = 1
         self.blocks = []
         self.single_translate = single_translate
+        self.parallel_workers = max(1, parallel_workers)
 
         self.resume = resume
-        self.bin_path = f"{Path(srt_name).parent}/.{Path(srt_name).stem}.temp.bin"
-        if self.resume:
-            self.load_state()
+        self.bin_path = progress_path(srt_name)
 
     def _make_new_book(self, book):
         pass
 
     def _parse_srt(self, srt_text):
-        blocks = re.split("\n\s*\n", srt_text)
+        blocks = re.split(r"\n\s*\n", srt_text)
 
         final_blocks = []
         new_block = {}
-        for i in range(0, len(blocks)):
-            block = blocks[i]
+        for block in blocks:
             if block.strip() == "":
                 continue
 
@@ -83,76 +123,96 @@ class SRTBookLoader(BaseBookLoader):
     def _get_block_except_text(self, block):
         return f"{block['number']}\n{block['time']}"
 
-    def _concat_blocks(self, sliced_text: str, text: str):
-        return f"{sliced_text}\n\n{text}" if sliced_text else text
+    def _emit_block(self, position, text):
+        """Append one output block: the source block's head, then `text`.
+
+        `--single_translate` drops the source line and keeps the number and
+        the timestamp, which are what makes the file still an srt.
+        """
+        head = (
+            self._get_block_except_text(self.blocks[position])
+            if self.single_translate
+            else self._get_block_text(self.blocks[position])
+        )
+        self.bilingual_result.append(f"{head}\n{text}" if text else head.rstrip())
 
     def _get_block_translate(self, block):
         return f"{block['number']}\n{block['text']}"
 
-    def _get_block_from(self, text):
-        text = text.strip()
-        if not text:
-            return {}
+    @staticmethod
+    def _aligned_reply(reply, cues):
+        if len(cues) == 1:
+            cue = cues[0]
+            lines = (reply or "").strip().lstrip("\ufeff").splitlines()
+            for header in (cue["number"], cue["time"]):
+                if len(lines) > 1 and lines[0].strip() == header:
+                    lines.pop(0)
+            text = "\n".join(lines).strip()
+            return [text] if text else None
 
-        block = text.splitlines()
-        if len(block) < 2:
-            return {"number": block[0], "text": ""}
-
-        return {"number": block[0], "text": "\n".join(block[1:])}
-
-    def _get_blocks_from(self, translate: str):
-        if not translate:
-            return []
-
-        blocks = []
-        blocks_text = translate.strip().split("\n\n")
-        for text in blocks_text:
-            blocks.append(self._get_block_from(text))
-
-        return blocks
-
-    def _check_blocks(self, translate_blocks, origin_blocks):
-        """
-        Check if the translated blocks match the original text, with only a simple check of the beginning numbers.
-        """
-        if len(translate_blocks) != len(origin_blocks):
-            return False
-
-        for t in zip(translate_blocks, origin_blocks):
-            i = 0
-            try:
-                i = int(t[0].get("number", 0))
-            except ValueError:
-                m = re.search(r"\s*\d+", t[0].get("number"))
-                if m:
-                    i = int(m.group())
-
-            j = int(t[1].get("number", -1))
-            if i != j:
-                print(f"check failed: {i}!={j}")
-                return False
-
-        return True
-
-    def _get_sliced_list(self):
-        sliced_list = []
-        sliced_text = ""
-        begin_index = 0
-        for i, block in enumerate(self.blocks):
-            text = self._get_block_translate(block)
-            if not text:
-                continue
-
-            if len(sliced_text + text) < self.accumulated_num:
-                sliced_text = self._concat_blocks(sliced_text, text)
+        parts = re.split(r"\n\s*\n", (reply or "").strip())
+        if len(parts) != len(cues):
+            return None
+        texts = []
+        for part, cue in zip(parts, cues):
+            lines = part.strip().splitlines()
+            if len(lines) >= 2 and lines[0].strip().isdigit():
+                if lines.pop(0).strip() != cue["number"]:
+                    return None
+                if lines and "-->" in lines[0]:
+                    lines.pop(0)
             else:
-                if sliced_text:
-                    sliced_list.append((begin_index, i, sliced_text))
-                sliced_text = text
-                begin_index = i
+                return None
+            text = "\n".join(lines).strip()
+            if not text:
+                return None
+            texts.append(text)
+        return texts
 
-        sliced_list.append((begin_index, len(self.blocks), sliced_text))
-        return sliced_list
+    def _translate_cues(self, cues):
+        if len(cues) > 1:
+            source = "\n\n".join(self._get_block_translate(cue) for cue in cues)
+            aligned = self._aligned_reply(self.translate_model.translate(source), cues)
+            if aligned is not None:
+                yield from aligned
+                after_checkpoint()
+                return
+            print(
+                RETRY_CUES_SEPARATELY.format(
+                    first=cues[0]["number"], last=cues[-1]["number"]
+                )
+            )
+        for cue in cues:
+            if not cue["text"]:
+                yield ""
+                continue
+            for attempt in request_attempts():
+                reply = self.translate_model.translate(self._get_block_translate(cue))
+                with attempt:
+                    aligned = self._aligned_reply(reply, [cue])
+                    if aligned is None:
+                        raise ValueError(EMPTY_CUE.format(number=cue["number"]))
+                if aligned is not None:
+                    yield aligned[0]
+                    after_checkpoint()
+                    break
+
+    def _cue_groups(self):
+        begin = size = 0
+        for index, cue in enumerate(self.blocks):
+            if not cue["text"]:
+                if size:
+                    yield begin, index
+                yield index, index + 1
+                begin, size = index + 1, 0
+                continue
+            length = len(self._get_block_translate(cue))
+            if size and size + length >= self.accumulated_num:
+                yield begin, index
+                begin, size = index, 0
+            size += (2 if size else 0) + length
+        if size:
+            yield begin, len(self.blocks)
 
     def make_bilingual_book(self):
         if self.accumulated_num > 512:
@@ -160,102 +220,70 @@ class SRTBookLoader(BaseBookLoader):
             self.accumulated_num = 512
 
         try:
-            with open(f"{self.srt_name}", encoding="utf-8") as f:
-                self.blocks = self._parse_srt(f.read())
+            raw = Path(self.srt_name).read_bytes()
+            self.output_encoding = (
+                "utf-8-sig" if raw.startswith(codecs.BOM_UTF8) else "utf-8"
+            )
+            self.blocks = self._parse_srt(
+                raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+            )
         except Exception as e:
             raise Exception("can not load file") from e
 
-        index = 0
-        p_to_save_len = len(self.p_to_save)
+        self._binding = settings(
+            sha256_bytes(raw),
+            self.language,
+            self._resolved_prompt(),
+            accumulated_num=self.accumulated_num,
+        )
+        if self.resume and resume_available(self.bin_path, self.srt_name):
+            with read_progress(self.bin_path) as state:
+                cues = state["cues"]
+                if (
+                    state["subtitle_settings"] != self._binding
+                    or not isinstance(cues, list)
+                    or len(cues) > len(self.blocks)
+                ):
+                    raise ValueError
+                for cue, source in zip(cues, self.blocks):
+                    if cue["number"] != source["number"] or not isinstance(
+                        cue["text"], str
+                    ):
+                        raise ValueError
+                self.p_to_save = [cue["text"] for cue in cues]
 
         try:
-            sliced_list = self._get_sliced_list()
-
-            for sliced in sliced_list:
-                begin, end, text = sliced
-
-                if not self.resume or index + (end - begin) > p_to_save_len:
-                    if index < p_to_save_len:
-                        self.p_to_save = self.p_to_save[:index]
-
-                    try:
-                        temp = self.translate_model.translate(text)
-                    except Exception as e:
-                        print(e)
-                        raise Exception("Something is wrong when translate") from e
-
-                    translated_blocks = self._get_blocks_from(temp)
-
-                    if self.accumulated_num > 1:
-                        if not self._check_blocks(
-                            translated_blocks, self.blocks[begin:end]
-                        ):
-                            translated_blocks = []
-                            # try to translate one by one, so don't accumulate too much
-                            print(
-                                f"retry it one by one:  {self.blocks[begin]['number']} - {self.blocks[end - 1]['number']}"
-                            )
-                            for block in self.blocks[begin:end]:
-                                try:
-                                    temp = self.translate_model.translate(
-                                        self._get_block_translate(block)
-                                    )
-                                except Exception as e:
-                                    print(e)
-                                    raise Exception(
-                                        "Something is wrong when translate"
-                                    ) from e
-                                translated_blocks.append(self._get_block_from(temp))
-
-                            if not self._check_blocks(
-                                translated_blocks, self.blocks[begin:end]
-                            ):
-                                raise Exception(
-                                    f"retry failed, adjust the srt manually."
-                                )
-
-                    for i, block in enumerate(translated_blocks):
-                        text = block.get("text", "")
-                        self.p_to_save.append(text)
-                        if self.single_translate:
-                            self.bilingual_result.append(
-                                f"{self._get_block_except_text(self.blocks[begin + i])}\n{text}"
-                            )
-                        else:
-                            self.bilingual_result.append(
-                                f"{self._get_block_text(self.blocks[begin + i])}\n{text}"
-                            )
-                else:
-                    for i, block in enumerate(self.blocks[begin:end]):
-                        text = self.p_to_save[begin + i]
-                        if self.single_translate:
-                            self.bilingual_result.append(
-                                f"{self._get_block_except_text(self.blocks[begin + i])}\n{text}"
-                            )
-                        else:
-                            self.bilingual_result.append(
-                                f"{self._get_block_text(self.blocks[begin + i])}\n{text}"
-                            )
-
-                index += end - begin
-                if self.is_test and index > self.test_num:
+            for begin, end in self._cue_groups():
+                missing = max(begin, len(self.p_to_save))
+                for text in self._translate_cues(self.blocks[missing:end]):
+                    self.p_to_save.append(text)
+                    self._save_progress()
+                for index in range(begin, end):
+                    self._emit_block(index, self.p_to_save[index])
+                if self.is_test and end > self.test_num:
                     break
 
-            self.save_file(
-                f"{Path(self.srt_name).parent}/{Path(self.srt_name).stem}_bilingual.srt",
-                self.bilingual_result,
+            out_path = (
+                f"{Path(self.srt_name).parent}/"
+                f"{Path(self.srt_name).stem}_bilingual.srt"
             )
+            self.save_file(out_path, self.bilingual_result)
+            self.announce_saved_book(out_path)
 
         except (KeyboardInterrupt, Exception) as e:
-            print(e)
-            print("you can resume it next time")
             self._save_progress()
             self._save_temp_book()
-            sys.exit(0)
+            if refused_by_provider(e):
+                raise
+            print(redact(e))
+            print("you can resume it next time")
+            sys.exit(130 if isinstance(e, KeyboardInterrupt) else 1)
 
     def _save_temp_book(self):
         for i, block in enumerate(self.blocks):
-            if i < len(self.p_to_save):
+            if not block["text"]:
+                self.bilingual_temp_result.append(self._get_block_except_text(block))
+            elif i < len(self.p_to_save):
                 text = self.p_to_save[i]
                 self.bilingual_temp_result.append(
                     f"{self._get_block_text(block)}\n{text}"
@@ -269,27 +297,10 @@ class SRTBookLoader(BaseBookLoader):
         )
 
     def _save_progress(self):
-        try:
-            with open(self.bin_path, "w", encoding="utf-8") as f:
-                f.write("===".join(self.p_to_save))
-        except:
-            raise Exception("can not save resume file")
-
-    def load_state(self):
-        try:
-            with open(self.bin_path, encoding="utf-8") as f:
-                text = f.read()
-                if text:
-                    self.p_to_save = text.split("===")
-                else:
-                    self.p_to_save = []
-
-        except Exception as e:
-            raise Exception("can not load resume file") from e
-
-    def save_file(self, book_path, content):
-        try:
-            with open(book_path, "w", encoding="utf-8") as f:
-                f.write("\n\n".join(content))
-        except:
-            raise Exception("can not save file")
+        cues = [
+            {"number": source["number"], "text": text}
+            for source, text in zip(self.blocks, self.p_to_save)
+        ]
+        write_progress(
+            self.bin_path, {"subtitle_settings": self._binding, "cues": cues}
+        )

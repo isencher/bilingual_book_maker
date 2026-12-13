@@ -1,12 +1,10 @@
 import time
 import random
-import re
 
-from book_maker.utils import LANGUAGES, TO_LANGUAGE_CODE
-
-from .base_translator import Base
-from rich import print
-from PyDeepLX import PyDeepLX
+from ..request_retry import patient_retry
+from ..vendor import deeplx
+from .base_translator import Base, NO_PROMPT_SECTIONS
+from .deepl_translator import deepl_supported_target
 
 
 class DeepLFree(Base):
@@ -14,54 +12,31 @@ class DeepLFree(Base):
     DeepL free translator
     """
 
+    # Handed text and nothing else: --prompt has no slot here.
+    PROMPT_SECTION_SLOTS = NO_PROMPT_SECTIONS
+
+    # `translate` waits out its own failures (`request_retry`), so no loader
+    # wraps it in a second wait.
+    owns_request_retries = True
+
     def __init__(self, key, language, **kwargs) -> None:
         super().__init__(key, language)
-        l = None
-        l = language if language in LANGUAGES else TO_LANGUAGE_CODE.get(language)
-        if l not in [
-            "bg",
-            "zh",
-            "cs",
-            "da",
-            "nl",
-            "en-US",
-            "en-GB",
-            "et",
-            "fi",
-            "fr",
-            "de",
-            "el",
-            "hu",
-            "id",
-            "it",
-            "ja",
-            "lv",
-            "lt",
-            "pl",
-            "pt-PT",
-            "pt-BR",
-            "ro",
-            "ru",
-            "sk",
-            "sl",
-            "es",
-            "sv",
-            "tr",
-            "uk",
-            "ko",
-            "nb",
-        ]:
-            raise Exception(f"DeepL do not support {l}")
-        self.language = l
+        self.language = deepl_supported_target(language)
         self.time_random = [0.3, 0.5, 1, 1.3, 1.5, 2]
 
     def rotate_key(self):
         pass
 
     def translate(self, text):
-        print(text)
-        t_text = str(PyDeepLX.translate(text, "EN", self.language))
+        t_text = self._request(text)
         # spider rule
         time.sleep(random.choice(self.time_random))
-        print("[bold green]" + re.sub("\n{3,}", "\n\n", t_text) + "[/bold green]")
+        return t_text
+
+    @patient_retry()
+    def _request(self, text):
+        """One request for `text`; the shared policy decides about the next."""
+        t_text = deeplx.translate(text, "EN", self.language)
+        if not isinstance(t_text, str) or not t_text:
+            raise ValueError("DeepL free answered with no translation")
         return t_text
